@@ -1,0 +1,77 @@
+name: Build YANNNN Toolbox IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unzip ToolBox.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f project.yml ] && [ -f ToolBox.zip ]; then
+            unzip -o -q ToolBox.zip
+          fi
+          ls -la
+
+      - name: Locate project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          proj_yml="$(find . -maxdepth 3 -name project.yml -not -path './.git/*' | head -n 1 || true)"
+          xcodeproj="$(find . -maxdepth 3 -name '*.xcodeproj' -not -path './.git/*' | head -n 1 || true)"
+          if [ -n "$proj_yml" ]; then
+            echo "mode=xcodegen" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$proj_yml")" >> "$GITHUB_OUTPUT"
+          elif [ -n "$xcodeproj" ]; then
+            echo "mode=xcodeproj" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$xcodeproj")" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::No project.yml or .xcodeproj found."
+            exit 1
+          fi
+
+      - name: XcodeGen
+        if: steps.locate.outputs.mode == 'xcodegen'
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+
+      - name: Build unsigned app
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -euo pipefail
+          project="$(ls -d *.xcodeproj | head -n 1)"
+          scheme="$(xcodebuild -list -json -project "$project" | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("project",{}).get("schemes",[]); print(s[0] if s else "")')"
+          echo "Scheme: $scheme"
+          xcodebuild -project "$project" -scheme "$scheme" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$GITHUB_WORKSPACE/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package IPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$(find "$GITHUB_WORKSPACE/build/Build/Products" -maxdepth 3 -name '*.app' -type d | head -n 1)"
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist" 2>/dev/null || echo build-${{ github.run_number }})"
+          ipa_name="YANNNN-Toolbox-v${version}.ipa"
+          mkdir Payload && cp -R "$app" Payload/ && zip -r -q "$ipa_name" Payload && rm -rf Payload
+          echo "ipa_name=$ipa_name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.ipa_name }}
+          path: ${{ steps.package.outputs.ipa_name }}
+          if-no-files-found: error
